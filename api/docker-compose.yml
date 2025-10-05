@@ -1,0 +1,26 @@
+version: '3.8'
+
+services:
+  porto-transport-api:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      - DATABASE_URL=sqlite:///./data/porto_transport.db
+      - DEBUG=false
+      - API_TITLE=Porto Public Transport API
+      - API_VERSION=2.0.0
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+volumes:
+  data:
+  logs:
