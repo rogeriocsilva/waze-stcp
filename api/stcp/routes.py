@@ -1,7 +1,9 @@
-from fastapi import Request, APIRouter,HTTPException
-from typing import List, Dict
+from fastapi import  APIRouter, Depends,HTTPException
+from typing import List
+import logging
 
-from stcp.utils import db_get_all_stops, db_get_all_routes, db_get_stop, db_get_route, db_get_stops_for_route_and_direction
+from stcp.models import RouteDetailsModel, RouteModel, StopDetailsModel, StopModel
+from stcp.service import STCPDataService, get_stcp_service
 
 router = APIRouter(
     prefix="/stcp",
@@ -9,57 +11,52 @@ router = APIRouter(
     responses={404: {"description": "Not found"}},
 )
 
+# Global service instance
+stcp_service = get_stcp_service()
 
-@router.get("/stops", summary="Get all STCP stops (static)")
-async def get_stcp_stops(request: Request) -> List[Dict]:
-    return await db_get_all_stops()
+# API Routes
+@router.get("/routes", response_model=List[RouteModel])
+async def get_all_routes(service: STCPDataService = Depends(get_stcp_service)):
+    """Get all available routes."""
+    try:
+        return await service.get_all_routes()
+    except Exception as e:
+        logging.error(f"Error getting all routes: {e}")
+        raise HTTPException(status_code=500, detail="Internal server error")
 
-@router.get("/stops/{stop_id}", summary="Get STCP stop details by stop ID")
-async def get_stcp_stop(stop_id: str) -> Dict:
-    stop = await db_get_stop(stop_id)
-    if not stop:
-        raise HTTPException(status_code=404, detail="Stop not found")
-    return stop
+@router.get("/routes/{route_id}", response_model=RouteDetailsModel)
+async def get_route_details(route_id: str, service: STCPDataService = Depends(get_stcp_service)):
+    """Get route details including all directions with stops in order."""
+    try:
+        route = await service.get_route_details(route_id)
+        if not route:
+            raise HTTPException(status_code=404, detail=f"Route {route_id} not found")
+        return route
+    except HTTPException:
+        raise
+    except Exception as e:
+        logging.error(f"Error getting route details for {route_id}: {e}")
+        raise HTTPException(status_code=500, detail="Internal server error")
 
+@router.get("/stops", response_model=List[StopModel])
+async def get_all_stops(service: STCPDataService = Depends(get_stcp_service)):
+    """Get all available stops."""
+    try:
+        return await service.get_all_stops()
+    except Exception as e:
+        logging.error(f"Error getting all stops: {e}")
+        raise HTTPException(status_code=500, detail="Internal server error")
 
-@router.get("/routes", summary="Get all STCP routes (static)")
-async def get_stcp_routes(request: Request) -> List[Dict]:
-    return await db_get_all_routes()
-
-@router.get("/routes/{route_id}", summary="Get STCP route details by route ID")
-async def get_stcp_route(route_id: str) -> Dict:
-    route = await db_get_route(route_id)
-    if not route:
-        raise HTTPException(status_code=404, detail="Route not found")
-    return route
-
-@router.get("/routes/{route_id}/stops", summary="Get stops for a specific route")
-async def get_stcp_route_stops(route_id: str, direction_id: int = 0) -> List[Dict]:
-    # Fetch stops for the given route_id from the database
-    stops = await db_get_stops_for_route_and_direction(route_id, direction_id)
-    if not stops:
-        raise HTTPException(status_code=404, detail="No stops found for this route")
-    return stops
-
-
-@router.get("/routes/{route_id}/directions/{direction_id}", summary="Get stops for a specific route and direction")
-async def get_stcp_route_direction_stops(route_id: str, direction_id: int) -> List[Dict]:
-    # Fetch stops for the given route_id and direction_id from the database
-    stops = await db_get_stops_for_route_and_direction(route_id, direction_id)
-    if not stops:
-        raise HTTPException(status_code=404, detail="No stops found for this route and direction")
-    return stops
-
-
-
-# @router.get("/vehicles", summary="Get real-time STCP vehicle positions")
-# async def get_stcp_vehicles():
-#     # Example: fetch real-time JSON data; adapt to actual format
-#     async with aiohttp.ClientSession() as session:
-#         resp = await session.get(REALTIME_VEHICLES_STCP)
-#         if resp.status != 200:
-#             raise HTTPException(
-#                 status_code=502, detail="Failed to fetch real-time data"
-#             )
-#         data = await resp.json()
-#     return data
+@router.get("/stops/{stop_id}", response_model=StopDetailsModel)
+async def get_stop_details(stop_id: str, service: STCPDataService = Depends(get_stcp_service)):
+    """Get stop details including all routes that serve this stop."""
+    try:
+        stop = await service.get_stop_details(stop_id)
+        if not stop:
+            raise HTTPException(status_code=404, detail=f"Stop {stop_id} not found")
+        return stop
+    except HTTPException:
+        raise
+    except Exception as e:
+        logging.error(f"Error getting stop details for {stop_id}: {e}")
+        raise HTTPException(status_code=500, detail="Internal server error")
