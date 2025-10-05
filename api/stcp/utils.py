@@ -3,9 +3,13 @@ import asyncio
 import zipfile
 import io
 import csv
+import logging
 from fastapi import HTTPException
 import aiosqlite
-from app_cache import Meta
+
+CONCURRENT_REQUESTS = 20  # adjust based on server tolerance
+
+
 
 GTFS_STCP_URL = "https://opendata.porto.digital/dataset/5275c986-592c-43f5-8f87-aabbd4e4f3a4/resource/415bf8d5-4c18-40b3-9516-9d9187185ef9/download/gtfs_stcp.zip"
 ROUTE_DETAILS_URL = (
@@ -14,13 +18,14 @@ ROUTE_DETAILS_URL = (
 STOP_DETAILS_URL = "https://stcp.pt/api/stops/{stop_id}"
 
 DB_FILE = "stcp_cache.db"
-meta = Meta()
 
 
 # -----------------------------------------------------------
-# Database
+# Database setup
 # -----------------------------------------------------------
 async def init_db():
+    """Create SQLite database tables if they do not exist."""
+    logging.info("Initializing database...")
     async with aiosqlite.connect(DB_FILE) as db:
         await db.execute(
             """CREATE TABLE IF NOT EXISTS stops (
@@ -71,12 +76,20 @@ async def init_db():
         )"""
         )
         await db.commit()
+    logging.info("Database initialized successfully.")
 
 
 # -----------------------------------------------------------
 # DB save helpers
 # -----------------------------------------------------------
 async def db_save_stop(stop):
+    """Insert or update stop data in the database."""
+    logging.debug(f"Saving stop {stop.get('stop_id')}")
+    
+    if not stop.get("stop_id"):
+        logging.warning("Stop missing stop_id, skipping.")
+        return
+
     async with aiosqlite.connect(DB_FILE) as db:
         await db.execute(
             """
@@ -101,6 +114,12 @@ async def db_save_stop(stop):
 
 
 async def db_save_route(route):
+    """Insert or update route data in the database."""
+    logging.debug(f"Saving route {route.get('route_id')}")
+    if not route.get("route_id"):
+        logging.warning("Route missing route_id, skipping.")
+        return
+    
     async with aiosqlite.connect(DB_FILE) as db:
         await db.execute(
             """
@@ -121,6 +140,10 @@ async def db_save_route(route):
 
 
 async def db_save_direction(route_id, direction):
+    """Insert or update route direction and its stops."""
+    logging.debug(
+        f"Saving direction {direction.get('direction_id')} for route {route_id}"
+    )
     async with aiosqlite.connect(DB_FILE) as db:
         await db.execute(
             """
@@ -151,77 +174,182 @@ async def db_save_direction(route_id, direction):
 
 
 async def db_get_directions_for_route(route_id: str):
+    """Return the set of direction IDs already stored for a given route."""
     async with aiosqlite.connect(DB_FILE) as db:
         async with db.execute(
             "SELECT direction_id FROM route_directions WHERE route_id=?", (route_id,)
         ) as cur:
             return {row[0] for row in await cur.fetchall()}
 
+async def db_get_all_stops():
+    """Return all stop IDs stored in the database."""
+    async with aiosqlite.connect(DB_FILE) as db:
+        async with db.execute("SELECT * FROM stops") as cur:
+            all_stops = await cur.fetchall()
+            return [dict(zip([column[0] for column in cur.description], row)) for row in all_stops]
+        
+        
+async def db_get_all_routes():
+    """Return all route IDs stored in the database."""
+    async with aiosqlite.connect(DB_FILE) as db:
+        async with db.execute("SELECT * FROM routes") as cur:
+            all_routes = await cur.fetchall()
+            return [dict(zip([column[0] for column in cur.description], row)) for row in all_routes]
+
+async def db_get_stop(stop_id):
+    """Return stop details for a given stop ID."""
+    async with aiosqlite.connect(DB_FILE) as db:
+        async with db.execute("SELECT * FROM stops WHERE stop_id=?", (stop_id,)) as cur:
+            row = await cur.fetchone()
+            if row:
+                columns = [column[0] for column in cur.description]
+                return dict(zip(columns, row))
+            return None
+
+async def db_get_route(route_id):
+    """Return route details for a given route ID."""
+    async with aiosqlite.connect(DB_FILE) as db:
+        async with db.execute("SELECT * FROM routes WHERE route_id=?", (route_id,)) as cur:
+            row = await cur.fetchone()
+            if row:
+                columns = [column[0] for column in cur.description]
+                return dict(zip(columns, row))
+            return None
+        
+
+async def db_get_stops_for_route_and_direction(route_id, direction_id):
+    """Return all stops for a given route ID and direction ID."""
+    async with aiosqlite.connect(DB_FILE) as db:
+        async with db.execute(
+            """
+            SELECT s.* FROM stops s
+            JOIN route_direction_stops rds ON s.stop_id = rds.stop_id
+            WHERE rds.route_id=? AND rds.direction_id=?
+            ORDER BY rds.stop_sequence
+            """,
+            (route_id, direction_id),
+        ) as cur:
+            rows = await cur.fetchall()
+            columns = [column[0] for column in cur.description]
+            return [dict(zip(columns, row)) for row in rows]
 
 # -----------------------------------------------------------
 # Fetch helpers
 # -----------------------------------------------------------
 async def fetch_json(session, url):
+    """Fetch JSON from a given URL, return None if request fails."""
+    logging.debug(f"Fetching JSON from {url}")
     async with session.get(url) as resp:
         if resp.status != 200:
+            logging.warning(f"Request failed: {url} (status {resp.status})")
             return None
         return await resp.json()
 
 
 async def fetch_route_details(session, route_id):
+    """Fetch route directions and save them if not already in DB."""
+    logging.info(f"Fetching route details for route {route_id}")
     existing_dirs = await db_get_directions_for_route(route_id)
     directions_found = set()
 
     for direction_id in [0, 1]:
         if direction_id in existing_dirs:
+            logging.debug(
+                f"Direction {direction_id} for route {route_id} already in DB, skipping."
+            )
             continue
 
-        data = await fetch_json(session, ROUTE_DETAILS_URL)
-        if data and isinstance(data, list):
-            for direction in data:
-                await db_save_direction(route_id, direction)
-                directions_found.add(direction.get("direction_id"))
-        await asyncio.sleep(0.5)
+        url = ROUTE_DETAILS_URL.format(route_id=route_id, direction_id=direction_id)
+        data = await fetch_json(session, url)
+        if data:
+            await db_save_direction(route_id, data)
+            directions_found.add(direction_id)
+            logging.debug(f"Saved directions for route {route_id}: {directions_found}")
+        else: # If no data returned, assume no more directions
+            logging.debug(f"No data for direction {direction_id} of route {route_id}")
 
 
 async def fetch_stop_details(session, stop_id):
+    """Fetch stop details from API and save them."""
+    logging.debug(f"Fetching stop details for stop {stop_id}")
     url = STOP_DETAILS_URL.format(stop_id=stop_id)
     data = await fetch_json(session, url)
     if data:
         await db_save_stop(data)
-    await asyncio.sleep(0.5)
+        logging.debug(f"Saved stop details for stop {stop_id}")
+    else:
+        logging.debug(f"No data found for stop {stop_id}")
 
 
 # -----------------------------------------------------------
 # Clean database
 # -----------------------------------------------------------
 async def db_clear():
+    """Clear all cached STCP data from the database."""
+    logging.warning("Clearing database...")
     async with aiosqlite.connect(DB_FILE) as db:
         await db.execute("DELETE FROM routes")
         await db.execute("DELETE FROM stops")
         await db.execute("DELETE FROM route_directions")
         await db.execute("DELETE FROM route_direction_stops")
         await db.commit()
+    logging.info("Database cleared.")
+
+
+async def fetch_stop_details_limited(session, stop_id, sem):
+    """Fetch stop details with concurrency limit."""
+    async with sem:
+        if await db_get_stop(stop_id):
+            logging.debug(f"Stop {stop_id} already in DB, skipping.")
+            return
+        await fetch_stop_details(session, stop_id)
+
+
+async def fetch_all_stops_concurrent(session, stop_ids):
+    sem = asyncio.Semaphore(CONCURRENT_REQUESTS)
+    tasks = [fetch_stop_details_limited(session, stop_id, sem) for stop_id in stop_ids]
+    await asyncio.gather(*tasks)
+
+
+async def fetch_route_details_limited(session, route_id, sem):
+    """Fetch route directions with concurrency limit."""
+    async with sem:
+        if await db_get_directions_for_route(route_id):
+            logging.debug(f"Route {route_id} directions already in DB, skipping.")
+            return
+        await fetch_route_details(session, route_id)
+
+
+async def fetch_all_routes_concurrent(session, route_ids):
+    sem = asyncio.Semaphore(CONCURRENT_REQUESTS)
+    tasks = [
+        fetch_route_details_limited(session, route_id, sem) for route_id in route_ids
+    ]
+    await asyncio.gather(*tasks)
 
 
 # -----------------------------------------------------------
 # Main loader
 # -----------------------------------------------------------
 async def load_stcp_gtfs(force_refresh: bool = False):
+    """Download GTFS ZIP, parse routes and stops, and store them in DB."""
+    logging.info("Loading STCP GTFS data...")
     await init_db()
 
     if force_refresh:
+        logging.info("Force refresh requested, clearing cache...")
         await db_clear()
-        await meta.set_stcp_routes(None)
-        await meta.set_stcp_stops(None)
 
+    # Download GTFS ZIP file
     async with aiohttp.ClientSession() as session:
         resp = await session.get(GTFS_STCP_URL)
         if resp.status != 200:
+            logging.error(f"Failed to fetch GTFS data (status {resp.status})")
             raise HTTPException(status_code=500, detail="Cannot fetch STCP GTFS")
         content = await resp.read()
 
     routes, stops = [], []
+    # Extract ZIP content
     with zipfile.ZipFile(io.BytesIO(content)) as z:
         with z.open("routes.txt") as f:
             routes = [
@@ -231,24 +359,29 @@ async def load_stcp_gtfs(force_refresh: bool = False):
             stops = [
                 row for row in csv.DictReader(io.TextIOWrapper(f, encoding="utf-8"))
             ]
+    logging.info(f"Parsed {len(routes)} routes and {len(stops)} stops from GTFS.")
 
+    # Save routes and stops to DB
     for r in routes:
         await db_save_route(r)
     for s in stops:
         await db_save_stop(s)
 
+    # Fetch route directions and stop details concurrently
     async with aiohttp.ClientSession() as session:
-        for r in routes:
-            await fetch_route_details(session, r["route_id"])
-        for s in stops:
-            await fetch_stop_details(session, s["stop_id"])
+        route_ids = [r["route_id"] for r in routes]
+        stop_ids = [s["stop_id"] for s in stops]
 
-    await meta.set_stcp_routes(routes)
-    await meta.set_stcp_stops(stops)
+        await fetch_all_routes_concurrent(session, route_ids)
+        await fetch_all_stops_concurrent(session, stop_ids)
+
+    logging.info("STCP GTFS data successfully loaded and cached.")
 
 
 # -----------------------------------------------------------
-# Force refresh
+# Force refresh wrapper
 # -----------------------------------------------------------
 async def refresh_stcp_data():
+    """Force refresh GTFS data (clears cache and reloads everything)."""
+    logging.info("Refreshing STCP GTFS data...")
     await load_stcp_gtfs(force_refresh=True)

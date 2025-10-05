@@ -1,0 +1,46 @@
+{
+    "route_id": "704",
+    "route_short_name": "704",
+    "route_long_name": "Boavista - Codiceira",
+    "route_desc": "",
+    "route_type": "3",
+    "route_url": "http://www.stcp.pt/pt/viajar/linhas/?linha=704",
+    "route_color": "FF0000",
+    "route_text_color": "FFFFFF",
+    "directions": [
+        {
+            "direction_url": "https://stcp.pt/api/route/704/stops/direction?direction_id=0",
+            "direction_id": 0,
+            "route_id": "704",
+            "has_selected_stops": true,
+            "stops": [
+                {
+                    "stop_id": "CMS5",
+                    "stop_name": "Casa Da Música (metro)",
+                    "stop_code": "CMS5",
+                    "zone_id": "PRT1",
+                    "stop_lat": 41.161279,
+                    "stop_lon": -8.629856,
+                    "stop_sequence": 1,
+                    "description": null
+                }
+            ],
+            "selected_stop_ids": [
+                "CMS5",
+                "CVI4",
+                "HSJ8",
+                "AM1",
+                "ERM4",
+                "COD"
+            ],
+            "timepoint_stop_ids": [
+                "CMS5",
+                "CVI4",
+                "HSJ8",
+                "AM1",
+                "ERM4",
+                "COD"
+            ]
+        }
+    ]
+}
